@@ -2,9 +2,14 @@ name: CI Guard
 
 on:
   pull_request:
-    branches: [main]
+    branches:
+      - main
   push:
-    branches: [main]
+    branches:
+      - main
+
+permissions:
+  contents: read
 
 jobs:
   ci-guard:
@@ -25,9 +30,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Forbidden-file & secret guard
-        shell: python3 {0}
+      - name: Forbidden-file and secret guard
+        shell: bash
         run: |
+          python3 - <<'PY'
           import re, subprocess, sys
 
           files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
@@ -68,6 +74,7 @@ jobs:
                   print(f"::error::{e}")
               sys.exit(1)
           print(f"Security scan passed across {len(files)} tracked files.")
+          PY
 
       - name: Syntax check (JS, Python, package.json)
         shell: bash
