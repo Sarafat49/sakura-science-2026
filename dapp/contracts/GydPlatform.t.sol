@@ -255,4 +255,161 @@ contract GydPlatformTest is Test {
         assertGt(executedAt, 0);
         assertEq(executionResult, "Command cancelled by sender");
     }
+
+    // =========================================================
+    // ACCESS LOG
+    // =========================================================
+
+    event AccessLogged(
+        address indexed lockAddress,
+        bytes32 indexed accessId,
+        bytes32 recordHash,
+        uint256 timestamp
+    );
+
+    address secondLock = address(0x5);
+    bytes32 constant NONCE = keccak256("access-nonce-001");
+    uint256 constant ACTION_AT = 1_800_000_000;
+
+    function _addApprovedLock(address _lock, string memory _id) internal {
+        vm.startPrank(owner);
+        platform.registerLock(_lock, lockName, _id, publicKeyFingerprint);
+        platform.approveLock(_lock);
+        vm.stopPrank();
+    }
+
+    function _accessId() internal pure returns (bytes32) {
+        return keccak256(abi.encode(NONCE));
+    }
+
+    function _recordHash() internal view returns (bytes32) {
+        return platform.computeRecordHash(
+            lockDevice, authorizedUser, "UNLOCK", true, ACTION_AT, NONCE
+        );
+    }
+
+    function _logOneAccess() internal {
+        _addApprovedLock(lockDevice, lockId);
+        bytes32 recordHash = _recordHash();
+        vm.prank(lockDevice);
+        platform.logAccess(_accessId(), recordHash);
+    }
+
+    // The main point of the new flow: no on-chain command exists beforehand.
+    function test_LogAccess_WithoutEarlierCommand() public {
+        vm.warp(ACTION_AT + 7);
+        _logOneAccess();
+
+        (bytes32 savedHash, uint256 loggedAt) = platform.getAccessLog(lockDevice, _accessId());
+        assertEq(savedHash, _recordHash());
+        assertEq(loggedAt, ACTION_AT + 7);
+        assertEq(platform.totalAccessLogs(), 1);
+        assertEq(platform.totalCommands(), 0);
+    }
+
+    function test_LogAccess_EmitsEvent() public {
+        _addApprovedLock(lockDevice, lockId);
+        bytes32 recordHash = _recordHash();
+
+        vm.expectEmit(true, true, true, true, address(platform));
+        emit AccessLogged(lockDevice, _accessId(), recordHash, block.timestamp);
+
+        vm.prank(lockDevice);
+        platform.logAccess(_accessId(), recordHash);
+    }
+
+    function test_LogAccess_RejectsSameAccessTwice() public {
+        _logOneAccess();
+
+        // A different hash must not replace the first one either.
+        vm.prank(lockDevice);
+        vm.expectRevert("Access already logged");
+        platform.logAccess(_accessId(), keccak256("edited record"));
+
+        (bytes32 savedHash, ) = platform.getAccessLog(lockDevice, _accessId());
+        assertEq(savedHash, _recordHash());
+        assertEq(platform.totalAccessLogs(), 1);
+    }
+
+    function test_LogAccess_RejectsUnregisteredCaller() public {
+        vm.prank(owner);
+        vm.expectRevert("Lock not registered");
+        platform.logAccess(_accessId(), keccak256("record"));
+    }
+
+    function test_LogAccess_RejectsUnapprovedLock() public {
+        vm.prank(owner);
+        platform.registerLock(lockDevice, lockName, lockId, publicKeyFingerprint);
+
+        vm.prank(lockDevice);
+        vm.expectRevert("Lock not approved");
+        platform.logAccess(_accessId(), keccak256("record"));
+    }
+
+    function test_LogAccess_RejectsLockAfterApprovalRemoved() public {
+        _addApprovedLock(lockDevice, lockId);
+        vm.prank(owner);
+        platform.rejectLock(lockDevice);
+
+        vm.prank(lockDevice);
+        vm.expectRevert("Lock not approved");
+        platform.logAccess(_accessId(), keccak256("record"));
+    }
+
+    function test_LogAccess_RejectsEmptyValues() public {
+        _addApprovedLock(lockDevice, lockId);
+
+        vm.prank(lockDevice);
+        vm.expectRevert("Access ID required");
+        platform.logAccess(bytes32(0), keccak256("record"));
+
+        vm.prank(lockDevice);
+        vm.expectRevert("Record hash required");
+        platform.logAccess(_accessId(), bytes32(0));
+    }
+
+    function test_LogAccess_OneLockCannotBlockAnother() public {
+        _addApprovedLock(lockDevice, lockId);
+        _addApprovedLock(secondLock, "LOCK_002");
+
+        vm.prank(secondLock);
+        platform.logAccess(_accessId(), keccak256("other lock"));
+
+        bytes32 recordHash = _recordHash();
+        vm.prank(lockDevice);
+        platform.logAccess(_accessId(), recordHash);
+
+        (bytes32 savedHash, ) = platform.getAccessLog(lockDevice, _accessId());
+        assertEq(savedHash, recordHash);
+        assertEq(platform.totalAccessLogs(), 2);
+    }
+
+    function test_VerifyAccessLog_AcceptsOriginalRecord() public {
+        _logOneAccess();
+        assertTrue(platform.verifyAccessLog(
+            lockDevice, authorizedUser, "UNLOCK", true, ACTION_AT, NONCE
+        ));
+    }
+
+    function test_VerifyAccessLog_DetectsEveryEditedField() public {
+        _logOneAccess();
+
+        assertFalse(platform.verifyAccessLog(secondLock, authorizedUser, "UNLOCK", true, ACTION_AT, NONCE));
+        assertFalse(platform.verifyAccessLog(lockDevice, admin, "UNLOCK", true, ACTION_AT, NONCE));
+        assertFalse(platform.verifyAccessLog(lockDevice, authorizedUser, "LOCK", true, ACTION_AT, NONCE));
+        assertFalse(platform.verifyAccessLog(lockDevice, authorizedUser, "UNLOCK", false, ACTION_AT, NONCE));
+        assertFalse(platform.verifyAccessLog(lockDevice, authorizedUser, "UNLOCK", true, ACTION_AT + 1, NONCE));
+        assertFalse(platform.verifyAccessLog(lockDevice, authorizedUser, "UNLOCK", true, ACTION_AT, keccak256("x")));
+    }
+
+    function test_VerifyAccessLog_FalseWhenNothingLogged() public view {
+        assertFalse(platform.verifyAccessLog(
+            lockDevice, authorizedUser, "UNLOCK", true, ACTION_AT, NONCE
+        ));
+    }
+
+    function test_GetAccessLog_RejectsUnknownEntry() public {
+        vm.expectRevert("Access log not found");
+        platform.getAccessLog(lockDevice, _accessId());
+    }
 }
