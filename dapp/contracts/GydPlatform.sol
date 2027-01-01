@@ -61,6 +61,13 @@ contract GydPlatform {
         string executionResult;
     }
 
+    // One entry in the access log, written after the door has already acted.
+    // Only a hash is stored, so the public chain never shows who opened the door.
+    struct AccessLog {
+        bytes32 recordHash;
+        uint256 loggedAt;
+    }
+
     // =========================================================
     // STATE VARIABLES
     // =========================================================
@@ -79,6 +86,12 @@ contract GydPlatform {
 
     // Anti replay: setiap user tidak boleh pakai nonce yang sama dua kali
     mapping(address => mapping(bytes32 => bool)) private usedNonces;
+
+    uint256 public totalAccessLogs;
+
+    // lock address => access ID => log entry
+    // Each lock has its own list, so one lock can never use up another lock's ID.
+    mapping(address => mapping(bytes32 => AccessLog)) private accessLogs;
 
     // =========================================================
     // EVENTS
@@ -152,6 +165,13 @@ contract GydPlatform {
     event CommandCancelled(
         uint256 indexed commandId,
         address indexed cancelledBy,
+        uint256 timestamp
+    );
+
+    event AccessLogged(
+        address indexed lockAddress,
+        bytes32 indexed accessId,
+        bytes32 recordHash,
         uint256 timestamp
     );
 
@@ -523,6 +543,97 @@ contract GydPlatform {
         command.executionResult = "Command cancelled by sender";
 
         emit CommandCancelled(_commandId, msg.sender, block.timestamp);
+    }
+
+    // =========================================================
+    // ACCESS LOG (written after the door opens)
+    //
+    // Old flow: submitEncryptedCommand -> wait for the block -> door opens
+    //           -> markCommandExecuted
+    // New flow: door opens -> logAccess
+    //
+    // The old functions above are unchanged, so both flows can be compared.
+    // =========================================================
+
+    /// @notice Save proof of one door action. Called by the lock's own wallet.
+    /// @dev No earlier on-chain command is needed, so the door never waits.
+    /// @param _accessId   keccak256(abi.encode(nonce)). The nonce itself must stay off-chain.
+    /// @param _recordHash Result of computeRecordHash() for this action.
+    function logAccess(bytes32 _accessId, bytes32 _recordHash) external onlyApprovedLock {
+        require(_accessId != bytes32(0), "Access ID required");
+        require(_recordHash != bytes32(0), "Record hash required");
+        require(accessLogs[msg.sender][_accessId].loggedAt == 0, "Access already logged");
+
+        accessLogs[msg.sender][_accessId] = AccessLog({
+            recordHash: _recordHash,
+            loggedAt: block.timestamp
+        });
+
+        totalAccessLogs++;
+
+        emit AccessLogged(msg.sender, _accessId, _recordHash, block.timestamp);
+    }
+
+    /// @notice Turn the full details of one door action into a single hash.
+    /// @dev The Raspberry Pi and the backend must hash the same fields in the same order.
+    ///      The secret random nonce stops outsiders from guessing the details:
+    ///      without it, they could try every known user until a hash matched.
+    /// @param _lockAddress Wallet address of the lock
+    /// @param _userAddress Wallet address of the person who sent the command
+    /// @param _action      "UNLOCK" or "LOCK", same as commandType in the backend
+    /// @param _success     Whether the door really moved
+    /// @param _actionAt    When the door acted (Unix time in seconds)
+    /// @param _nonce       The command's 32-byte random nonce
+    function computeRecordHash(
+        address _lockAddress,
+        address _userAddress,
+        string memory _action,
+        bool _success,
+        uint256 _actionAt,
+        bytes32 _nonce
+    ) public pure returns (bytes32) {
+        return keccak256(
+            abi.encode(_lockAddress, _userAddress, _action, _success, _actionAt, _nonce)
+        );
+    }
+
+    /// @notice Check that a database record still matches what was logged on-chain.
+    /// @return True only if an entry exists and every detail is unchanged.
+    function verifyAccessLog(
+        address _lockAddress,
+        address _userAddress,
+        string memory _action,
+        bool _success,
+        uint256 _actionAt,
+        bytes32 _nonce
+    ) external view returns (bool) {
+        bytes32 accessId = keccak256(abi.encode(_nonce));
+        bytes32 savedHash = accessLogs[_lockAddress][accessId].recordHash;
+
+        if (savedHash == bytes32(0)) {
+            return false;
+        }
+
+        return savedHash == computeRecordHash(
+            _lockAddress,
+            _userAddress,
+            _action,
+            _success,
+            _actionAt,
+            _nonce
+        );
+    }
+
+    /// @notice Read one saved entry.
+    function getAccessLog(address _lockAddress, bytes32 _accessId)
+        external
+        view
+        returns (bytes32 recordHash, uint256 loggedAt)
+    {
+        AccessLog memory log = accessLogs[_lockAddress][_accessId];
+        require(log.loggedAt != 0, "Access log not found");
+
+        return (log.recordHash, log.loggedAt);
     }
 
     // =========================================================
